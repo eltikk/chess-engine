@@ -180,6 +180,91 @@ int attackPenalty(const Board& board, int kingSquare, bool white) {
     return weight * attackerScale[std::min(attackers, 7)] / 100;
 }
 
+// Type of the piece on an occupied square, from 0 (pawn) to 5 (king)
+int pieceTypeAt(const Board& board, int square) {
+    int piece = WHITE_PAWN;
+
+    while (!BitUtils::getBit(board.getPieceBitboard(static_cast<Piece>(piece)), square)) {
+        ++piece;
+    }
+
+    return piece % 6;
+}
+
+// Pieces of both colors on occupied that attack square, with occupied blocking the sliders. The
+// piece bitboards are those before the exchange, so pieces that have left occupied are ignored.
+std::uint64_t attackersTo(const Board& board, int square, std::uint64_t occupied) {
+    const std::uint64_t queens =
+        board.getPieceBitboard(WHITE_QUEEN) | board.getPieceBitboard(BLACK_QUEEN);
+    const std::uint64_t bishops =
+        board.getPieceBitboard(WHITE_BISHOP) | board.getPieceBitboard(BLACK_BISHOP) | queens;
+    const std::uint64_t rooks =
+        board.getPieceBitboard(WHITE_ROOK) | board.getPieceBitboard(BLACK_ROOK) | queens;
+    const std::uint64_t knights =
+        board.getPieceBitboard(WHITE_KNIGHT) | board.getPieceBitboard(BLACK_KNIGHT);
+    const std::uint64_t kings =
+        board.getPieceBitboard(WHITE_KING) | board.getPieceBitboard(BLACK_KING);
+
+    const std::uint64_t attackers =
+        (MoveGenerator::getPawnAttacks(square, false) & board.getPieceBitboard(WHITE_PAWN)) |
+        (MoveGenerator::getPawnAttacks(square, true) & board.getPieceBitboard(BLACK_PAWN)) |
+        (MoveGenerator::getKnightAttacks(square) & knights) |
+        (MoveGenerator::getKingAttacks(square) & kings) |
+        (MagicBitboards::getBishopAttacks(square, occupied) & bishops) |
+        (MagicBitboards::getRookAttacks(square, occupied) & rooks);
+
+    return attackers & occupied;
+}
+
+// Whether the piece on from may capture the piece on square without leaving its king attacked
+bool isLegalCapture(const Board& board, int from, int square, bool white, std::uint64_t occupied) {
+    occupied ^= 1ULL << from;
+
+    const std::uint64_t enemies =
+        (white ? board.getBlackPieces() : board.getWhitePieces()) & occupied & ~(1ULL << square);
+    const std::uint64_t king = board.getPieceBitboard(white ? WHITE_KING : BLACK_KING);
+
+    if (BitUtils::getBit(king, from)) {
+        return (attackersTo(board, square, occupied) & enemies) == 0;
+    }
+
+    // Only the piece on square can give check without a slider: the exchange starts with a legal
+    // move, and every later move is a capture there. Moving another piece can only open a line.
+    // The king is still on its square, since a king move ends the exchange.
+    const int kingSquare = BitUtils::lsb(king);
+    const std::uint64_t queens = board.getPieceBitboard(white ? BLACK_QUEEN : WHITE_QUEEN);
+    const std::uint64_t bishops = board.getPieceBitboard(white ? BLACK_BISHOP : WHITE_BISHOP);
+    const std::uint64_t rooks = board.getPieceBitboard(white ? BLACK_ROOK : WHITE_ROOK);
+
+    const std::uint64_t checkers =
+        (MagicBitboards::getBishopAttacks(kingSquare, occupied) & (bishops | queens)) |
+        (MagicBitboards::getRookAttacks(kingSquare, occupied) & (rooks | queens));
+
+    return (checkers & enemies) == 0;
+}
+
+// The least valuable piece of one side that may capture on square, the lowest square first among
+// equals, or -1 if there is none
+int leastValuableAttacker(const Board& board, int square, bool white, std::uint64_t occupied) {
+    const std::uint64_t attackers = attackersTo(board, square, occupied) &
+                                    (white ? board.getWhitePieces() : board.getBlackPieces());
+
+    for (int piece = white ? WHITE_PAWN : BLACK_PAWN; piece <= (white ? WHITE_KING : BLACK_KING);
+         ++piece) {
+        std::uint64_t candidates = attackers & board.getPieceBitboard(static_cast<Piece>(piece));
+
+        while (candidates) {
+            const int from = BitUtils::popLSB(candidates);
+
+            if (isLegalCapture(board, from, square, white, occupied)) {
+                return from;
+            }
+        }
+    }
+
+    return -1;
+}
+
 } // namespace
 
 int Evaluation::gamePhase(const Board& board) {
@@ -249,7 +334,6 @@ int Evaluation::kingSafety(const Board& board, bool white) {
 }
 
 int Evaluation::evaluate(const Board& board) {
-    constexpr int pieceValues[6] = {100, 320, 330, 500, 900, 0};
     int score = 0;
 
     int middlegame = 0;
@@ -288,3 +372,68 @@ int Evaluation::evaluate(const Board& board) {
     return score;
 }
 
+int Evaluation::staticExchange(const Board& board, const Move& move) {
+    if (move.type == MoveType::KingCastle || move.type == MoveType::QueenCastle) {
+        return 0;
+    }
+
+    constexpr int pawnValue = pieceValues[0];
+    constexpr int queenValue = pieceValues[4];
+
+    const int square = move.to;
+    bool white = board.isWhiteToMove();
+    std::uint64_t occupied = board.getOccupied() ^ (1ULL << move.from);
+
+    // gain[i] is what the side making the ith move of the exchange has won if it stops there.
+    // Every later move takes a piece off the board, so there are at most 32.
+    int gain[32]{};
+    int depth = 0;
+
+    if (move.type == MoveType::EnPassant) {
+        gain[0] = pawnValue;
+        occupied ^= 1ULL << (white ? square - 8 : square + 8);
+    } else if (BitUtils::getBit(occupied, square)) {
+        gain[0] = pieceValues[pieceTypeAt(board, square)];
+    }
+
+    // Value of the piece standing on square, which the next capture wins
+    int target = pieceValues[pieceTypeAt(board, move.from)];
+
+    if (move.promotionPiece != PIECE_COUNT) {
+        target = pieceValues[move.promotionPiece % 6];
+        gain[0] += target - pawnValue;
+    }
+
+    occupied |= 1ULL << square;
+
+    while (true) {
+        white = !white;
+        const int from = leastValuableAttacker(board, square, white, occupied);
+
+        if (from < 0) {
+            break;
+        }
+
+        const int type = pieceTypeAt(board, from);
+
+        ++depth;
+        gain[depth] = target - gain[depth - 1];
+        target = pieceValues[type];
+
+        // Pawns only reach the first or last rank by promoting
+        if (type == 0 && (square < 8 || square >= 56)) {
+            gain[depth] += queenValue - pawnValue;
+            target = queenValue;
+        }
+
+        // Removing the capturing piece uncovers the sliders behind it
+        occupied ^= 1ULL << from;
+    }
+
+    // Each side recaptures only if that leaves it better off than stopping
+    for (; depth > 0; --depth) {
+        gain[depth - 1] = std::min(gain[depth - 1], -gain[depth]);
+    }
+
+    return gain[0];
+}
