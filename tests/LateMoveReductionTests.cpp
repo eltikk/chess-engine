@@ -17,8 +17,9 @@ constexpr int mateScore = 100000;
 
 const char* kiwipete = "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1";
 
-// Ten captures and promotions, ordered before every quiet move, and quiet moves of which only Nd6
-// gives check
+// Eleven captures and promotions: seven win material and are ordered before every quiet move,
+// and the four onto b8, which the a8 rook covers, lose the pawn and are ordered after them. Of the
+// quiet moves only Nd6 gives check.
 const char* manyTactics = "r3k3/1P6/8/3p1p2/2N1B3/8/5PPP/R3K2R w KQq - 0 1";
 
 // After 1.Rf1 the g1 rook is pinned and Black, with no spare piece moves, is in zugzwang
@@ -218,8 +219,8 @@ TEST_CASE("Only late quiet moves that do not give check are reduced") {
     Board board;
     board.loadFEN(manyTactics);
 
-    // Every tactical move sorts before the quiet ones, so all quiet moves are late, and several
-    // captures and promotions are late too
+    // Seven captures and promotions sort before the quiet moves, so all quiet moves are late, and
+    // several captures and promotions are late too
     const MoveCounts counts = countMoves(board);
     EXPECT_TRUE(counts.tactical > Search::lateMoveReductionMinMoves);
     EXPECT_EQ(1, counts.quietChecks);
@@ -275,7 +276,7 @@ TEST_CASE("The table move and killers are searched at full depth") {
     tt.store(board.getHash(), 1, 0, TranspositionTable::Bound::Exact, rookMove, 0);
     EXPECT_EQ(plain - 1, reducedAtNode(board, &tt));
 
-    // Killers follow the tactical moves, so they are late, but not reduced
+    // Killers follow the winning captures and promotions, so they are late, but not reduced
     Search::MoveOrdering ordering;
     ordering.killers[0] = {kingMove, pawnMove};
     EXPECT_EQ(plain - 2, reducedAtNode(board, nullptr, &ordering));

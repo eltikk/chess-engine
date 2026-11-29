@@ -13,85 +13,31 @@
 
 namespace {
 
+// Value of a piece as Board::getPieceAt reports it, as the evaluation counts it
 int pieceValue(char piece) {
     switch (piece) {
     case 'P':
     case 'p':
-        return 100;
+        return Evaluation::pieceValues[0];
 
     case 'N':
     case 'n':
-        return 320;
+        return Evaluation::pieceValues[1];
 
     case 'B':
     case 'b':
-        return 330;
+        return Evaluation::pieceValues[2];
 
     case 'R':
     case 'r':
-        return 500;
+        return Evaluation::pieceValues[3];
 
     case 'Q':
     case 'q':
-        return 900;
+        return Evaluation::pieceValues[4];
 
     default:
         return 0;
-    }
-}
-
-int scoreMove(const Board& board, const Move& move, const Search::HistoryTable* history) {
-    constexpr int pieceValues[6] = {100, 320, 330, 500, 900, 0};
-
-    switch (move.type) {
-    case MoveType::PromotionCapture: {
-        int victim = pieceValue(board.getPieceAt(move.to));
-        int promotion = pieceValues[move.promotionPiece % 6];
-
-        return 30000 + victim * 10 + promotion;
-    }
-
-    case MoveType::Promotion: {
-        int promotion = pieceValues[move.promotionPiece % 6];
-
-        return 20000 + promotion;
-    }
-
-    case MoveType::Capture: {
-        int attacker = pieceValue(board.getPieceAt(move.from));
-        int victim = pieceValue(board.getPieceAt(move.to));
-
-        return 10000 + victim * 10 - attacker;
-    }
-
-    case MoveType::EnPassant:
-        return 10900;
-
-    default:
-        return history != nullptr ? (*history)[board.isWhiteToMove()][move.from][move.to] : 0;
-    }
-}
-
-static_assert(Search::MoveOrdering::maxHistory < 10000, "history must rank below captures");
-
-struct ScoredMove {
-    int score;
-    Move move;
-};
-
-void orderMoves(const Board& board, MoveList& moves,
-                const Search::HistoryTable* history = nullptr) {
-    ScoredMove scored[MoveList::capacity];
-
-    for (int i = 0; i < moves.count; ++i) {
-        scored[i] = ScoredMove{scoreMove(board, moves.moves[i], history), moves.moves[i]};
-    }
-
-    std::sort(scored, scored + moves.count,
-              [](const ScoredMove& a, const ScoredMove& b) { return a.score > b.score; });
-
-    for (int i = 0; i < moves.count; ++i) {
-        moves.moves[i] = scored[i].move;
     }
 }
 
@@ -104,7 +50,82 @@ bool isQuiet(const Move& move) {
            move.type == MoveType::KingCastle || move.type == MoveType::QueenCastle;
 }
 
-// Moves the killers to the front of the quiet moves, which follow the captures and promotions
+// Move ordering scores fall in bands that cannot overlap, from the highest: captures and promotions
+// that do not lose material, from captureScore up; quiet moves, from 0 to below maxHistory; and
+// captures and promotions that lose material, which score their static exchange value, below
+// -equalExchangeMargin. The table move and the killers are moved to their places after sorting.
+constexpr int promotionCaptureScore = 30000;
+constexpr int promotionScore = 20000;
+constexpr int captureScore = 10000;
+
+constexpr int pawnValue = Evaluation::pieceValues[0];
+constexpr int queenValue = Evaluation::pieceValues[4];
+
+// A near-equal exchange heuristic: tactical moves whose exchange loses at most the difference
+// between a bishop and a knight are ordered with the equal exchanges. Every piece value is a
+// multiple of 10, so this admits exactly the exchanges that lose 10: mostly a bishop taking a
+// defended knight, but also any longer sequence with the same net loss. Ordered after every quiet
+// move, bishop for knight trades made searches of positions with pinned minor pieces take many
+// times the nodes.
+constexpr int equalExchangeMargin = Evaluation::pieceValues[2] - Evaluation::pieceValues[1];
+
+static_assert(equalExchangeMargin >= 0 && equalExchangeMargin < pawnValue);
+
+// The lowest capture score is a pawn taken by a queen, the highest a queen taken by a king
+static_assert(captureScore + pawnValue * 10 - queenValue >= Search::MoveOrdering::maxHistory,
+              "history must rank below captures");
+static_assert(captureScore + queenValue * 10 < promotionScore);
+static_assert(promotionScore + queenValue < promotionCaptureScore);
+
+// Order among the captures and promotions that do not lose material: promotion captures, then
+// promotions, then captures, each by the most valuable victim and promotion and, among captures,
+// the least valuable attacker
+int tacticalScore(const Board& board, const Move& move) {
+    switch (move.type) {
+    case MoveType::PromotionCapture:
+        return promotionCaptureScore + pieceValue(board.getPieceAt(move.to)) * 10 +
+               Evaluation::pieceValues[move.promotionPiece % 6];
+
+    case MoveType::Promotion:
+        return promotionScore + Evaluation::pieceValues[move.promotionPiece % 6];
+
+    case MoveType::EnPassant:
+        return captureScore + pawnValue * 10 - pawnValue;
+
+    default:
+        return captureScore + pieceValue(board.getPieceAt(move.to)) * 10 -
+               pieceValue(board.getPieceAt(move.from));
+    }
+}
+
+// The table move is searched first whatever its score, so its exchange is not evaluated: it is
+// sorted as if it did not lose material and moved to the front afterwards
+int scoreMove(const Board& board, const Move& move, const Move& ttMove,
+              const Search::HistoryTable* history) {
+    if (isQuiet(move)) {
+        return history != nullptr ? (*history)[board.isWhiteToMove()][move.from][move.to] : 0;
+    }
+
+    if (sameMove(move, ttMove)) {
+        return tacticalScore(board, move);
+    }
+
+    const int exchange = Evaluation::staticExchange(board, move);
+
+    return exchange >= -equalExchangeMargin ? tacticalScore(board, move) : exchange;
+}
+
+// Moves of equal score are ordered by their index in the generated list, so the order is the same
+// whichever sorting algorithm the standard library uses
+struct ScoredMove {
+    int score;
+    int index;
+    Move move;
+};
+
+// Moves the killers to the front of the quiet moves, which follow the captures and promotions that
+// do not lose material. A killer only matches a quiet move: a capture between the same squares,
+// which may follow the quiet moves, is not the move that caused the cutoff.
 void orderKillers(MoveList& moves, const std::array<Move, 2>& killers) {
     int next = 0;
 
@@ -114,7 +135,7 @@ void orderKillers(MoveList& moves, const std::array<Move, 2>& killers) {
 
     for (const Move& killer : killers) {
         for (int i = next; i < moves.count; ++i) {
-            if (sameMove(moves.moves[i], killer)) {
+            if (isQuiet(moves.moves[i]) && sameMove(moves.moves[i], killer)) {
                 std::rotate(moves.moves + next, moves.moves + i, moves.moves + i + 1);
                 ++next;
                 break;
@@ -348,7 +369,8 @@ int quiescence(Board& board, int alpha, int beta, int ply, std::uint64_t* qNodes
         moves.count = tacticalCount;
     }
 
-    orderMoves(board, moves);
+    // Every move is searched; losing captures only come last
+    Search::orderMoves(board, moves);
 
     for (int i = 0; i < moves.count; ++i) {
         const Move& move = moves.moves[i];
@@ -407,6 +429,37 @@ int Search::lateMoveReduction(int depth, int moveNumber, bool pvNode) {
 
     // PV nodes decide the score reported for the root, so their moves are reduced one ply less
     return pvNode ? std::max(reduction - 1, 0) : reduction;
+}
+
+void Search::orderMoves(const Board& board, MoveList& moves, const Move& ttMove,
+                        const MoveOrdering* ordering, int ply) {
+    const HistoryTable* history = ordering != nullptr ? &ordering->history : nullptr;
+    ScoredMove scored[MoveList::capacity];
+
+    for (int i = 0; i < moves.count; ++i) {
+        scored[i] =
+            ScoredMove{scoreMove(board, moves.moves[i], ttMove, history), i, moves.moves[i]};
+    }
+
+    std::sort(scored, scored + moves.count, [](const ScoredMove& a, const ScoredMove& b) {
+        return a.score != b.score ? a.score > b.score : a.index < b.index;
+    });
+
+    for (int i = 0; i < moves.count; ++i) {
+        moves.moves[i] = scored[i].move;
+    }
+
+    if (ordering != nullptr && ply >= 0 && ply < maxSearchDepth) {
+        orderKillers(moves, ordering->killers[ply]);
+    }
+
+    // Search the table move first, keeping the order of the remaining moves
+    for (int i = 0; i < moves.count; ++i) {
+        if (sameMove(moves.moves[i], ttMove)) {
+            std::rotate(moves.moves, moves.moves + i, moves.moves + i + 1);
+            break;
+        }
+    }
 }
 
 void Search::MoveOrdering::updateHistory(bool whiteToMove, const Move& move, int depth) {
@@ -509,24 +562,12 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         }
     }
 
-    orderMoves(board, moves, ordering != nullptr ? &ordering->history : nullptr);
+    orderMoves(board, moves, ttMove, ordering, ply);
 
     const bool useKillers = ordering != nullptr && ply < maxSearchDepth;
 
     // Only this node stores killers for its ply, so they stay the same while its moves are searched
     const std::array<Move, 2> killers = useKillers ? ordering->killers[ply] : std::array<Move, 2>{};
-
-    if (useKillers) {
-        orderKillers(moves, killers);
-    }
-
-    // Search the stored best move first, keeping the order of the remaining moves
-    for (int i = 0; i < moves.count; ++i) {
-        if (sameMove(moves.moves[i], ttMove)) {
-            std::rotate(moves.moves, moves.moves + i, moves.moves + i + 1);
-            break;
-        }
-    }
 
     int bestScore = std::numeric_limits<int>::min();
     Move bestMove = moves.moves[0];

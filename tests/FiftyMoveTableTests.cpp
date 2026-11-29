@@ -3,10 +3,12 @@
 #include "Search.h"
 #include "TestUtils.h"
 #include "TranspositionTable.h"
+#include "Zobrist.h"
 
 #include <atomic>
 #include <limits>
 #include <string>
+#include <vector>
 
 // The halfmove clock is not part of the hash. A score that relied on a fifty-move draw must only be
 // reused at the clock it was searched with, and a mate score must not be reused where the
@@ -50,6 +52,43 @@ std::string pawnMovesOnlyFen(int halfmoveClock) {
 // King and queen against king: every line keeps the clock counting
 std::string kingQueenFen(int halfmoveClock) {
     return withClock("7k/8/8/8/8/8/1Q6/K7 w", halfmoveClock);
+}
+
+// The placement and side to move of a position with a white king and queen and a black king
+std::string kingQueenPlacement(int whiteKing, int queen, int blackKing, bool whiteToMove) {
+    std::string placement;
+
+    for (int rank = 7; rank >= 0; --rank) {
+        int empty = 0;
+
+        for (int file = 0; file < 8; ++file) {
+            const int square = rank * 8 + file;
+            const char piece = square == whiteKing   ? 'K'
+                               : square == queen     ? 'Q'
+                               : square == blackKing ? 'k'
+                                                     : 0;
+
+            if (piece == 0) {
+                ++empty;
+                continue;
+            }
+
+            if (empty > 0) {
+                placement += static_cast<char>('0' + empty);
+                empty = 0;
+            }
+
+            placement += piece;
+        }
+
+        if (empty > 0) {
+            placement += static_cast<char>('0' + empty);
+        }
+
+        placement += rank > 0 ? "/" : "";
+    }
+
+    return placement + (whiteToMove ? " w" : " b");
 }
 
 // White's only legal move is Ka1-b1, which keeps the clock counting: a2 is covered by the b3 pawn
@@ -429,38 +468,187 @@ TEST_CASE("Clock-tagged cutoffs after a capture or pawn move do not tie the posi
 }
 
 TEST_CASE("Scores relying on tagged cutoffs in a real search are stored for that clock only") {
-    // Late move reductions would shape the tree differently and reach this position elsewhere
+    // Late move reductions would shape the tree differently
+    constexpr int rootClock = 90;
     TranspositionTable tt(16);
-    Board root = boardFrom(kingQueenFen(90));
+    Board root = boardFrom(kingQueenFen(rootClock));
     Search::Limits limits;
     limits.depth = 9;
     limits.lateMoveReductions = false;
     Search::findBestMove(root, limits, nullptr, {}, &tt);
 
-    // Reached at ply 7 and clock 97, where a clock-tagged cutoff below it made it a lower bound of
-    // -860. A fresh search gives -860 at clock 97 but -864 at clock 0.
+    // The clock changes scores in this ending: at ply 7, this placement scores -860 at clock 97
+    // but -864 at clock 0
     const std::string placement = "8/8/8/6k1/8/K7/Q7/8 b";
     Board atClock = boardFrom(withClock(placement, 97));
     Board atZero = boardFrom(withClock(placement, 0));
     EXPECT_EQ(-860, Search::negamax(atClock, 2, 7, -infinity, infinity));
     EXPECT_EQ(-864, Search::negamax(atZero, 2, 7, -infinity, infinity));
 
-    int score = 0;
-    Move move{};
-    bool clockDependent = false;
-    const std::uint64_t hitsBefore = tt.getHits();
+    // Which positions the search stores, and which bounds, depends on its move order, so every
+    // position it can have stored is checked: each placement of the three pieces, untagged entries
+    // at clock 0 and tagged ones at each clock from the root's to the last before the limit. Wide
+    // windows return any stored lower bound (and exact score) or upper bound, at plies from the
+    // position itself.
+    //
+    // These checks rely on facts of this fixture, not on properties of the table in general:
+    // - Nothing resets the clock before a store: the only capture, of the queen, leaves bare kings,
+    //   a draw scored before the table is read, and neither side can pass, since null move pruning
+    //   needs two pieces. A position stored at ply p has clock 90 + p and at most 9 - p plies
+    //   left, so clock + depth never passes 99, and a probe at the entry's own clock, like one at
+    //   clock 0, finds its full depth.
+    // - White is to move at even plies only, so a tag is an even clock exactly when White is to
+    //   move.
+    //
+    // A stored bound is not comparable in general with a table-free search of its depth: the search
+    // used deeper results from the table, which can move a score either way, towards the draw as
+    // well, at any clock. Only depth-1 entries are compared with table-free searches. Their moves
+    // go straight to quiescence, which never reads the table, so they hold for a table-free search
+    // of depth 1 at the clock they were searched with if tagged, and at clock 0 if not, since a
+    // search that reaches no fifty-move draw is the same at any lower clock.
+    int found = 0;
+    int tagged = 0;
+    int untagged = 0;
+    int checkedTagged = 0;
+    int checkedUntagged = 0;
+    int wrongAtOwnClock = 0;
+    int wrongUntagged = 0;
+    int usableAtOtherClocks = 0;
+    int wrongParity = 0;
+    int misreported = 0;
+    int wrongAtClockZero = 0;
 
-    EXPECT_TRUE(tt.probe(atZero.getHash(), 2, -861, -860, 7, score, move, 97, &clockDependent));
-    EXPECT_EQ(-860, score);
-    EXPECT_TRUE(clockDependent);
+    std::vector<int> clocks = {0};
 
-    // Found at clock 0, but not returned
-    EXPECT_FALSE(tt.probe(atZero.getHash(), 2, -865, -864, 7, score, move, 0));
-    EXPECT_EQ(hitsBefore + 2, tt.getHits());
+    for (int clock = rootClock; clock < TranspositionTable::fiftyMoveLimit; ++clock) {
+        clocks.push_back(clock);
+    }
 
-    Board warm = boardFrom(withClock(placement, 0));
-    EXPECT_EQ(Search::negamax(atZero, 2, 7, -865, -864),
-              Search::negamax(warm, 2, 7, -865, -864, nullptr, nullptr, &tt));
+    for (int side = 0; side < 2; ++side) {
+        for (int whiteKing = 0; whiteKing < 64; ++whiteKing) {
+            for (int queen = 0; queen < 64; ++queen) {
+                for (int blackKing = 0; blackKing < 64; ++blackKing) {
+                    if (whiteKing == queen || whiteKing == blackKing || queen == blackKing) {
+                        continue;
+                    }
+
+                    const std::uint64_t key = Zobrist::pieceKey(WHITE_KING, whiteKing) ^
+                                              Zobrist::pieceKey(WHITE_QUEEN, queen) ^
+                                              Zobrist::pieceKey(BLACK_KING, blackKing) ^
+                                              Zobrist::castlingKey(0) ^
+                                              (side == 0 ? 0 : Zobrist::sideToMoveKey());
+
+                    // Skip positions the table does not hold
+                    int score = 0;
+                    Move move{};
+                    const std::uint64_t hits = tt.getHits();
+                    tt.probe(key, Search::maxSearchDepth, -infinity, infinity, 0, score, move);
+
+                    if (tt.getHits() == hits) {
+                        continue;
+                    }
+
+                    const std::string candidate =
+                        kingQueenPlacement(whiteKing, queen, blackKing, side == 0);
+                    EXPECT_EQ(hashOf(withClock(candidate, 0)), key);
+                    ++found;
+
+                    for (const int clock : clocks) {
+                        for (const bool lower : {true, false}) {
+                            const int alpha = lower ? -infinity : infinity - 1;
+                            const int beta = alpha + 1;
+
+                            // The deepest search the entry answers at this clock; a probe this
+                            // close to the limit only answers depths that stay short of it
+                            int depth = 0;
+                            int stored = 0;
+                            bool clockDependent = false;
+
+                            for (int d = 1; d < TranspositionTable::fiftyMoveLimit - clock; ++d) {
+                                bool dependent = false;
+
+                                if (!tt.probe(key, d, alpha, beta, 0, score, move, clock,
+                                              &dependent)) {
+                                    break;
+                                }
+
+                                depth = d;
+                                stored = score;
+                                clockDependent = dependent;
+                            }
+
+                            // Untagged entries, usable at every clock, are checked once, at clock 0
+                            if (depth == 0 || (!clockDependent && clock != 0)) {
+                                continue;
+                            }
+
+                            // A search of the position at this clock is cut off by the entry, and
+                            // reports that its score relied on the clock exactly when the entry is
+                            // tagged, so that the positions above are tagged in turn
+                            int clockPly = noHistoryPly;
+                            Board cutoff = boardFrom(withClock(candidate, clock));
+                            const int result =
+                                Search::negamax(cutoff, depth, 0, alpha, beta, nullptr, nullptr,
+                                                &tt, nullptr, nullptr, nullptr, &clockPly);
+                            misreported += result != stored ||
+                                           clockPly != (clockDependent ? -clock : noHistoryPly);
+
+                            auto holds = [&](int value) {
+                                return lower ? value >= stored : value <= stored;
+                            };
+
+                            if (!clockDependent) {
+                                ++untagged;
+
+                                if (depth == 1) {
+                                    ++checkedUntagged;
+                                    Board fresh = boardFrom(withClock(candidate, 0));
+                                    wrongUntagged += !holds(Search::negamax(fresh, 1, 0));
+                                }
+
+                                continue;
+                            }
+
+                            ++tagged;
+                            wrongParity += ((clock - rootClock) % 2 == 0) != (side == 0);
+
+                            for (const int other : {0, clock - 1, clock + 1}) {
+                                usableAtOtherClocks +=
+                                    other < TranspositionTable::fiftyMoveLimit &&
+                                    tt.probe(key, 1, alpha, beta, 0, score, move, other);
+                            }
+
+                            if (depth > 1) {
+                                continue;
+                            }
+
+                            ++checkedTagged;
+
+                            Board own = boardFrom(withClock(candidate, clock));
+                            wrongAtOwnClock += !holds(Search::negamax(own, 1, 0));
+
+                            Board fresh = boardFrom(withClock(candidate, 0));
+                            wrongAtClockZero += !holds(Search::negamax(fresh, 1, 0));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The search relied on fifty-move draws, and some of what it stored that way would be false
+    // at clock 0
+    EXPECT_TRUE(found > 1000);
+    EXPECT_TRUE(tagged > 1000);
+    EXPECT_TRUE(untagged > 1000);
+    EXPECT_TRUE(checkedTagged > 100);
+    EXPECT_TRUE(checkedUntagged > 100);
+    EXPECT_TRUE(wrongAtClockZero > 10);
+    EXPECT_EQ(0, misreported);
+    EXPECT_EQ(0, wrongAtOwnClock);
+    EXPECT_EQ(0, wrongUntagged);
+    EXPECT_EQ(0, usableAtOtherClocks);
+    EXPECT_EQ(0, wrongParity);
 }
 
 TEST_CASE("Interrupted searches near the limit restore the board and store nothing false") {

@@ -111,7 +111,8 @@ class Search {
 
     // Quiet move ordering learned during one search and kept across its iterations
     struct MoveOrdering {
-        // Below every capture and promotion score, so history only orders quiet moves
+        // Below every capture and promotion that does not lose material, so history only orders
+        // quiet moves
         static constexpr int maxHistory = 8192;
 
         KillerTable killers{};
@@ -120,6 +121,19 @@ class Search {
         // Rewards a quiet move that caused a beta cutoff, keeping the score within maxHistory
         void updateHistory(bool whiteToMove, const Move& move, int depth);
     };
+
+    // Orders moves for searching, best first:
+    //   1. the table move, if it is among them;
+    //   2. captures and promotions that static exchange evaluation scores at 0 or more, or that
+    //      lose at most the difference between a bishop and a knight (a near-equal exchange):
+    //      promotion captures, then promotions from queen down, then captures, most valuable
+    //      victim first and then least valuable attacker (MVV-LVA);
+    //   3. quiet moves: the killers stored for ply, the most recent first, then the rest by
+    //      history;
+    //   4. captures and promotions that lose more material, the smallest loss first.
+    // Moves of equal score keep the order they are given in.
+    static void orderMoves(const Board& board, MoveList& moves, const Move& ttMove = Move{},
+                           const MoveOrdering* ordering = nullptr, int ply = 0);
 
     // If given, historyPly is lowered to the ply of the earliest position a repetition draw in this
     // search relied on (negative for positions before the root), and clockPly to the ply of the
