@@ -369,15 +369,28 @@ int quiescence(Board& board, int alpha, int beta, int ply, std::uint64_t* qNodes
         moves.count = tacticalCount;
     }
 
-    // Every move is searched; losing captures only come last
+    // Losing captures come last
     Search::orderMoves(board, moves);
+
+    // Evasions are all searched, since a pruned one could hide a checkmate
+    const bool pruneLosingCaptures = !inCheck && control != nullptr && control->seePruning;
 
     for (int i = 0; i < moves.count; ++i) {
         const Move& move = moves.moves[i];
 
+        const bool losing = pruneLosingCaptures && move.type == MoveType::Capture &&
+                            Evaluation::staticExchange(board, move) < -Search::seePruningMargin;
+
         UndoState undo;
 
         board.makeMove(move, undo);
+
+        // Exchange evaluation ignores checks, which may win more than the exchange loses
+        if (losing && !MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
+            board.unmakeMove(move, undo);
+            ++control->seePrunedCaptures;
+            continue;
+        }
 
         int score =
             -quiescence(board, -beta, -alpha, ply + 1, qNodes, historyPly, control, clockPly);
@@ -872,6 +885,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
     control.hardDeadline = limits.hardDeadline;
     control.nullMovePruning = limits.nullMovePruning;
     control.lateMoveReductions = limits.lateMoveReductions;
+    control.seePruning = limits.seePruning;
 
     const auto startTime = Clock::now();
 
@@ -917,7 +931,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
                 depth, *bestMove, root->score, totalNodes, timeMs, nps, tt->getHits() - initialHits,
                 tt->getCutoffs() - initialCutoffs, control.nullMoveTries, control.nullMoveCutoffs,
                 root->aspiration, root->failHighs, root->failLows, control.reducedSearches,
-                control.reducedResearches});
+                control.reducedResearches, control.seePrunedCaptures});
         }
     }
 

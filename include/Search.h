@@ -36,6 +36,8 @@ class Search {
         // beat alpha
         std::uint64_t reducedSearches = 0;
         std::uint64_t reducedResearches = 0;
+        // Captures quiescence search skipped because they lose material
+        std::uint64_t seePrunedCaptures = 0;
     };
 
     // A completed search of the root moves: the best move and its exact score
@@ -75,6 +77,11 @@ class Search {
     // nodes, and always leaves the reduced search at least one ply.
     static int lateMoveReduction(int depth, int moveNumber, bool pvNode);
 
+    // Quiescence search outside check skips captures that static exchange evaluation scores below
+    // -seePruningMargin, a pawn, unless they give check. Promotions are always searched, and so is
+    // en passant, which never loses material.
+    static constexpr int seePruningMargin = 100;
+
     // No new iteration starts after the soft deadline; the hard deadline interrupts one in progress
     struct Limits {
         int depth = maxSearchDepth;
@@ -82,6 +89,7 @@ class Search {
         Clock::time_point hardDeadline = Clock::time_point::max();
         bool nullMovePruning = true;
         bool lateMoveReductions = true;
+        bool seePruning = true;
     };
 
     // Once stopped is set, every search function returns at once and its score must be ignored
@@ -100,6 +108,10 @@ class Search {
         bool lateMoveReductions = false;
         std::uint64_t reducedSearches = 0;
         std::uint64_t reducedResearches = 0;
+
+        // So does skipping losing captures in quiescence search
+        bool seePruning = false;
+        std::uint64_t seePrunedCaptures = 0;
     };
 
     // Quiet moves that caused a beta cutoff, two per ply, the most recent first
