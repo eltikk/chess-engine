@@ -38,6 +38,8 @@ class Search {
         std::uint64_t reducedResearches = 0;
         // Captures quiescence search skipped because they lose material
         std::uint64_t seePrunedCaptures = 0;
+        // Nodes returned from their static evaluation by reverse futility pruning
+        std::uint64_t reverseFutilityCutoffs = 0;
     };
 
     // A completed search of the root moves: the best move and its exact score
@@ -82,6 +84,15 @@ class Search {
     // en passant, which never loses material.
     static constexpr int seePruningMargin = 100;
 
+    // Reverse futility pruning: a non-PV node, not in check, with at most reverseFutilityMaxDepth
+    // plies left returns its static evaluation less reverseFutilityMargin per ply left, without a
+    // search, when that still reaches beta. The margin allows a lost pawn and some positional swing
+    // per ply, but not a hanging piece; smaller margins delayed the mate after Win at Chess 1's
+    // quiet queen sacrifice by two plies. Deeper nodes are left to null move pruning, which
+    // searches.
+    static constexpr int reverseFutilityMaxDepth = 3;
+    static constexpr int reverseFutilityMargin = 160;
+
     // No new iteration starts after the soft deadline; the hard deadline interrupts one in progress
     struct Limits {
         int depth = maxSearchDepth;
@@ -90,6 +101,7 @@ class Search {
         bool nullMovePruning = true;
         bool lateMoveReductions = true;
         bool seePruning = true;
+        bool reverseFutilityPruning = true;
     };
 
     // Once stopped is set, every search function returns at once and its score must be ignored
@@ -112,6 +124,10 @@ class Search {
         // So does skipping losing captures in quiescence search
         bool seePruning = false;
         std::uint64_t seePrunedCaptures = 0;
+
+        // And so does trusting the static evaluation well above beta
+        bool reverseFutilityPruning = false;
+        std::uint64_t reverseFutilityCutoffs = 0;
     };
 
     // Quiet moves that caused a beta cutoff, two per ply, the most recent first

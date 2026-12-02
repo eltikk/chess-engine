@@ -93,8 +93,8 @@ std::uint64_t triesBelowEval(const char* fen) {
     return rootNullMoveTries(board, beta - 1, beta);
 }
 
-// Without late move reductions or SEE pruning, so null move pruning is the only difference from an
-// exact search
+// Without late move reductions, SEE pruning or reverse futility pruning, so null move pruning is
+// the only difference from an exact search
 std::vector<Search::IterationInfo> iterate(Board& board, int depth, bool nullMovePruning) {
     std::vector<Search::IterationInfo> iterations;
     Search::Limits limits;
@@ -102,6 +102,7 @@ std::vector<Search::IterationInfo> iterate(Board& board, int depth, bool nullMov
     limits.nullMovePruning = nullMovePruning;
     limits.lateMoveReductions = false;
     limits.seePruning = false;
+    limits.reverseFutilityPruning = false;
     Search::findBestMove(board, limits, nullptr, [&iterations](const Search::IterationInfo& info) {
         iterations.push_back(info);
     });

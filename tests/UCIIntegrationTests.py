@@ -611,8 +611,9 @@ def fresh_search(options, position, go):
     return output
 
 
-default = fresh_search([], KIWIPETE, "go depth 4")
-small = fresh_search(["setoption name Hash value 1"], KIWIPETE, "go depth 4")
+# Deep enough for a 1 MB table to fill up and change the search
+default = fresh_search([], KIWIPETE, "go depth 5")
+small = fresh_search(["setoption name Hash value 1"], KIWIPETE, "go depth 5")
 assert last_nodes(small) != last_nodes(default)
 
 # Option names are case-insensitive, and resizing drops the entries of earlier searches
@@ -622,13 +623,13 @@ session.search("go depth 4")
 session.send("setoption name hash value 1")
 ready(session)
 session.send(KIWIPETE)
-resized = session.search("go depth 4")
+resized = session.search("go depth 5")
 assert last_nodes(resized) == last_nodes(small)
 
 # The same size again keeps the entries
 session.send("setoption name Hash value 1")
 ready(session)
-kept = session.search("go depth 4")
+kept = session.search("go depth 5")
 assert last_nodes(kept) < last_nodes(resized)
 
 # Out-of-range values are clamped; malformed or unknown options are ignored

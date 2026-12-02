@@ -140,6 +140,9 @@ std::vector<Search::IterationInfo> iterate(Board& board, int depth, bool lateMov
     limits.depth = depth;
     limits.lateMoveReductions = lateMoveReductions;
     limits.nullMovePruning = nullMovePruning;
+
+    // Off, as some tests compare searches without reductions or null moves with full-window ones
+    limits.reverseFutilityPruning = false;
     Search::findBestMove(board, limits, nullptr, [&iterations](const Search::IterationInfo& info) {
         iterations.push_back(info);
     });
@@ -546,6 +549,7 @@ TEST_CASE("A timed search with reductions reports only completed iterations") {
         Search::Limits limits;
         limits.depth = depth;
         limits.hardDeadline = Search::Clock::now() + referenceTime * step / 8;
+        limits.reverseFutilityPruning = false; // As in iterate
 
         std::vector<Search::IterationInfo> iterations;
         const auto bestMove = Search::findBestMove(

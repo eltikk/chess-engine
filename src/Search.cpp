@@ -263,6 +263,42 @@ bool canTryNullMove(const Board& board, int depth, int alpha, int beta, bool aft
     return (board.isWhiteToMove() ? staticEval : -staticEval) >= beta;
 }
 
+// The score reverse futility pruning fails high with, or nothing if the node must be searched. The
+// node must have legal moves, since its evaluation would hide checkmate or stalemate.
+std::optional<int> reverseFutilityScore(const Board& board, int depth, int alpha, int beta,
+                                        const Search::Control* control) {
+    constexpr int mateScore = 100000;
+    constexpr int mateThreshold = mateScore - 1000;
+
+    if (control == nullptr || !control->reverseFutilityPruning ||
+        depth > Search::reverseFutilityMaxDepth) {
+        return std::nullopt;
+    }
+
+    // PV nodes need exact scores, and an evaluation cannot prove a mate bound
+    if (beta - alpha > 1 || std::abs(beta) >= mateThreshold) {
+        return std::nullopt;
+    }
+
+    // The evaluation knows nothing of the clock, so it would miss fifty-move draws that this
+    // node's search can reach
+    if (board.getHalfmoveClock() + depth >= Board::fiftyMoveLimit) {
+        return std::nullopt;
+    }
+
+    // Threats against a king in check are not in the evaluation. Without a piece, the side to move
+    // may be in zugzwang, where its pawn and king moves can only make its position worse.
+    if (pieceCount(board) == 0 || MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
+        return std::nullopt;
+    }
+
+    const int eval = Evaluation::evaluate(board);
+    const int bound =
+        (board.isWhiteToMove() ? eval : -eval) - Search::reverseFutilityMargin * depth;
+
+    return bound >= beta ? std::optional<int>(bound) : std::nullopt;
+}
+
 // Nodes in check reduce nothing: every evasion answers a threat, and so few moves give their order
 // little meaning
 bool canReduceLateMoves(const Board& board, int depth, const Search::Control* control) {
@@ -545,6 +581,13 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
 
     if (isFiftyMoveDraw(board, ply, clockPly)) {
         return 0;
+    }
+
+    // Like a null move cutoff, the bound is a guess, so it is not stored in the table
+    if (const std::optional<int> futilityScore =
+            reverseFutilityScore(board, depth, alpha, beta, control)) {
+        ++control->reverseFutilityCutoffs;
+        return *futilityScore;
     }
 
     if (canTryNullMove(board, depth, alpha, beta, afterNullMove, control)) {
@@ -886,6 +929,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
     control.nullMovePruning = limits.nullMovePruning;
     control.lateMoveReductions = limits.lateMoveReductions;
     control.seePruning = limits.seePruning;
+    control.reverseFutilityPruning = limits.reverseFutilityPruning;
 
     const auto startTime = Clock::now();
 
@@ -931,7 +975,8 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
                 depth, *bestMove, root->score, totalNodes, timeMs, nps, tt->getHits() - initialHits,
                 tt->getCutoffs() - initialCutoffs, control.nullMoveTries, control.nullMoveCutoffs,
                 root->aspiration, root->failHighs, root->failLows, control.reducedSearches,
-                control.reducedResearches, control.seePrunedCaptures});
+                control.reducedResearches, control.seePrunedCaptures,
+                control.reverseFutilityCutoffs});
         }
     }
 
