@@ -296,3 +296,82 @@ TEST_CASE("Legal move generation leaves the board unchanged") {
     EXPECT_EQ(original.getHalfmoveClock(), board.getHalfmoveClock());
     EXPECT_EQ(original.getFullmoveCounter(), board.getFullmoveCounter());
 }
+
+namespace {
+
+// Compares hasLegalMove with the generator at every position up to depth plies away
+void checkHasLegalMove(Board& board, int depth, int& positions, int& withoutMoves, int& wrong) {
+    MoveList moves;
+    MoveGenerator::generateLegalMoves(board, moves);
+    const std::uint64_t hash = board.getHash();
+
+    ++positions;
+    withoutMoves += moves.count == 0;
+    wrong += MoveGenerator::hasLegalMove(board) != (moves.count > 0) || board.getHash() != hash;
+
+    for (int i = 0; depth > 0 && i < moves.count; ++i) {
+        UndoState undo;
+        board.makeMove(moves.moves[i], undo);
+        checkHasLegalMove(board, depth - 1, positions, withoutMoves, wrong);
+        board.unmakeMove(moves.moves[i], undo);
+    }
+}
+
+} // namespace
+
+TEST_CASE("hasLegalMove agrees with the legal move generator") {
+    MoveGenerator::init();
+
+    // The last four reach many checkmates and stalemates
+    const char* positions[] = {
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+        "rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8",
+        "7k/8/5K2/8/8/8/8/1Q4R1 w - - 0 1",
+        "7k/7b/p3pK2/p3p3/p3p3/p3p3/P3P3/7R w - - 0 1",
+        "4R1bk/p7/p3p3/p3p1K1/P3p3/4P3/8/8 w - - 0 1",
+        "5bnr/4p1pq/4Qpkr/7p/7P/4P3/PPPP1PP1/RNB1KBNR b KQ - 2 10",
+    };
+
+    int visited = 0;
+    int withoutMoves = 0;
+    int wrong = 0;
+
+    for (const char* fen : positions) {
+        Board board;
+        board.loadFEN(fen);
+        checkHasLegalMove(board, 3, visited, withoutMoves, wrong);
+    }
+
+    EXPECT_TRUE(visited > 100000);
+    EXPECT_TRUE(withoutMoves > 50);
+    EXPECT_EQ(0, wrong);
+}
+
+TEST_CASE("hasLegalMove finds a single legal move") {
+    struct Position {
+        const char* fen;
+        int moves;
+    };
+
+    const Position positions[] = {
+        // Black can only capture en passant, or is stalemated without it
+        {"k7/2Q5/8/8/2Pp4/3P4/8/4K3 b - c3 0 1", 1},
+        {"k7/2Q5/8/8/2Pp4/3P4/8/4K3 b - - 0 1", 0},
+        // Only the knight can move
+        {"k7/2Q5/8/8/8/8/2P5/n3K3 b - - 0 1", 2},
+        // The bishop is pinned, and the pawns are blocked
+        {"7k/5K1b/p3p3/p3p3/p3p3/p3p3/P3P3/7R b - - 0 1", 0},
+    };
+
+    MoveGenerator::init();
+
+    for (const Position& position : positions) {
+        Board board;
+        board.loadFEN(position.fen);
+        MoveList moves;
+        MoveGenerator::generateLegalMoves(board, moves);
+        EXPECT_EQ(position.moves, moves.count);
+        EXPECT_EQ(position.moves > 0, MoveGenerator::hasLegalMove(board));
+    }
+}

@@ -460,3 +460,33 @@ void MoveGenerator::generateLegalMoves(Board& board, MoveList& legalMoves){
         }
     }
 }
+
+bool MoveGenerator::hasLegalMove(Board& board){
+    // Castling is left out: whenever it is legal, so is the king's step toward the rook
+    constexpr void (*generators[])(const Board&, MoveList&) = {
+        generatePawnMoves, generateKnightMoves, generateKingMoves,
+        generateBishopMoves, generateRookMoves, generateQueenMoves
+    };
+
+    bool whiteToMove = board.isWhiteToMove();
+    MoveList moves;
+
+    for(const auto generate : generators){
+        moves.clear();
+        generate(board, moves);
+
+        for(int i = 0; i < moves.count; i++){
+            UndoState undo;
+
+            board.makeMove(moves.moves[i], undo);
+            bool leavesKingInCheck = isKingInCheck(board, whiteToMove);
+            board.unmakeMove(moves.moves[i], undo);
+
+            if(!leavesKingInCheck){
+                return true;
+            }
+        }
+    }
+
+    return false;
+}

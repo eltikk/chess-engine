@@ -154,7 +154,7 @@ int exactScore(Board& board, int depth) {
     return fullWindowAlphaBeta(board, depth, 0, -infinity, infinity);
 }
 
-// Iterative deepening without null move pruning, late move reductions, SEE pruning or reverse
+// Iterative deepening without null move pruning, late move reductions, SEE pruning or either
 // futility pruning, whose scores are exact
 Search::Limits exactLimits(int depth) {
     Search::Limits limits;
@@ -163,6 +163,7 @@ Search::Limits exactLimits(int depth) {
     limits.lateMoveReductions = false;
     limits.seePruning = false;
     limits.reverseFutilityPruning = false;
+    limits.futilityPruning = false;
     return limits;
 }
 

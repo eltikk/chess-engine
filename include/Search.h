@@ -40,6 +40,8 @@ class Search {
         std::uint64_t seePrunedCaptures = 0;
         // Nodes returned from their static evaluation by reverse futility pruning
         std::uint64_t reverseFutilityCutoffs = 0;
+        // Quiet moves futility pruning skipped because the static evaluation is too far below alpha
+        std::uint64_t futilityPrunedMoves = 0;
     };
 
     // A completed search of the root moves: the best move and its exact score
@@ -93,6 +95,23 @@ class Search {
     static constexpr int reverseFutilityMaxDepth = 3;
     static constexpr int reverseFutilityMargin = 160;
 
+    // Futility pruning: a non-PV node with one ply left, not in check, skips quiet moves after the
+    // first when its static evaluation plus futilityMargin does not exceed alpha. Moves that give
+    // check or repeat a position are searched, and so is every move against a king with only pawns,
+    // which keeps pawn endings free of the extra evaluation. Stalemating moves are searched if that
+    // sum is negative; otherwise the draw cannot beat it and they may be skipped.
+    //
+    // The reply is then in quiescence search, where it can stand pat, so a skipped move scores at
+    // most the evaluation after it. The margin has to cover what one quiet move adds to that. It
+    // fell short for 26 of about a billion quiet moves from random games, none of which gained more
+    // than 196, and king safety can add over 350 in constructed positions. A fail low that skipped
+    // moves is therefore a guess and is not stored in the table, though like a reverse futility
+    // cutoff it counts in the scores stored above it.
+    //
+    // With more plies left, not even the evaluation after the move bounds its score: a quiet threat
+    // can win material two plies later.
+    static constexpr int futilityMargin = 160;
+
     // No new iteration starts after the soft deadline; the hard deadline interrupts one in progress
     struct Limits {
         int depth = maxSearchDepth;
@@ -102,6 +121,7 @@ class Search {
         bool lateMoveReductions = true;
         bool seePruning = true;
         bool reverseFutilityPruning = true;
+        bool futilityPruning = true;
     };
 
     // Once stopped is set, every search function returns at once and its score must be ignored
@@ -128,6 +148,10 @@ class Search {
         // And so does trusting the static evaluation well above beta
         bool reverseFutilityPruning = false;
         std::uint64_t reverseFutilityCutoffs = 0;
+
+        // And so does skipping quiet moves well below alpha
+        bool futilityPruning = false;
+        std::uint64_t futilityPrunedMoves = 0;
     };
 
     // Quiet moves that caused a beta cutoff, two per ply, the most recent first

@@ -217,10 +217,8 @@ bool shouldStop(Search::Control* control) {
 
 bool wasStopped(const Search::Control* control) { return control != nullptr && control->stopped; }
 
-// Knights, bishops, rooks and queens of the side to move
-int pieceCount(const Board& board) {
-    const bool white = board.isWhiteToMove();
-
+// Knights, bishops, rooks and queens of one side
+int pieceCount(const Board& board, bool white) {
     return BitUtils::popcount(board.getPieceBitboard(white ? WHITE_KNIGHT : BLACK_KNIGHT) |
                               board.getPieceBitboard(white ? WHITE_BISHOP : BLACK_BISHOP) |
                               board.getPieceBitboard(white ? WHITE_ROOK : BLACK_ROOK) |
@@ -253,7 +251,8 @@ bool canTryNullMove(const Board& board, int depth, int alpha, int beta, bool aft
     // A pass is illegal in check. Zugzwang, where it would beat every move, is common when the side
     // to move has at most one piece, whose spare moves run out, as with a pinned rook in a rook
     // ending.
-    if (pieceCount(board) < 2 || MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
+    if (pieceCount(board, board.isWhiteToMove()) < 2 ||
+        MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
         return false;
     }
 
@@ -263,10 +262,22 @@ bool canTryNullMove(const Board& board, int depth, int alpha, int beta, bool aft
     return (board.isWhiteToMove() ? staticEval : -staticEval) >= beta;
 }
 
+// The node's static evaluation from its side to move's point of view. Both futility prunings may
+// need it, so staticEval keeps it.
+int evaluateOnce(const Board& board, std::optional<int>& staticEval) {
+    if (!staticEval.has_value()) {
+        const int eval = Evaluation::evaluate(board);
+        staticEval = board.isWhiteToMove() ? eval : -eval;
+    }
+
+    return *staticEval;
+}
+
 // The score reverse futility pruning fails high with, or nothing if the node must be searched. The
 // node must have legal moves, since its evaluation would hide checkmate or stalemate.
 std::optional<int> reverseFutilityScore(const Board& board, int depth, int alpha, int beta,
-                                        const Search::Control* control) {
+                                        const Search::Control* control,
+                                        std::optional<int>& staticEval) {
     constexpr int mateScore = 100000;
     constexpr int mateThreshold = mateScore - 1000;
 
@@ -288,15 +299,62 @@ std::optional<int> reverseFutilityScore(const Board& board, int depth, int alpha
 
     // Threats against a king in check are not in the evaluation. Without a piece, the side to move
     // may be in zugzwang, where its pawn and king moves can only make its position worse.
-    if (pieceCount(board) == 0 || MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
+    if (pieceCount(board, board.isWhiteToMove()) == 0 ||
+        MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
         return std::nullopt;
     }
 
-    const int eval = Evaluation::evaluate(board);
-    const int bound =
-        (board.isWhiteToMove() ? eval : -eval) - Search::reverseFutilityMargin * depth;
+    const int bound = evaluateOnce(board, staticEval) - Search::reverseFutilityMargin * depth;
 
     return bound >= beta ? std::optional<int>(bound) : std::nullopt;
+}
+
+// The most a quiet move is assumed to score at a node where futility pruning applies, which is at
+// most alpha, or nothing if every move must be searched. alpha and beta are the node's own window.
+std::optional<int> futilityBound(const Board& board, int depth, int alpha, int beta,
+                                 const Search::Control* control, std::optional<int>& staticEval) {
+    constexpr int mateScore = 100000;
+    constexpr int mateThreshold = mateScore - 1000;
+
+    // With more plies left, the side to move can follow the quiet move up, so the evaluation after
+    // it does not bound its score
+    if (control == nullptr || !control->futilityPruning || depth != 1) {
+        return std::nullopt;
+    }
+
+    // PV nodes need exact scores. Every evaluation is far below a mate bound, so a search for a
+    // mate would skip all its quiet moves.
+    if (beta - alpha > 1 || std::abs(beta) >= mateThreshold) {
+        return std::nullopt;
+    }
+
+    // The evaluation knows nothing of the clock, so it would miss fifty-move draws that save this
+    // node
+    if (board.getHalfmoveClock() + depth >= Board::fiftyMoveLimit) {
+        return std::nullopt;
+    }
+
+    // Against a king with only pawns every move is searched, which keeps pawn endings free of the
+    // evaluation. This is not needed for safety: canPruneMove finds stalemates exactly. Every
+    // evasion answers a threat that is not in the evaluation.
+    if (pieceCount(board, !board.isWhiteToMove()) == 0 ||
+        MoveGenerator::isKingInCheck(board, board.isWhiteToMove())) {
+        return std::nullopt;
+    }
+
+    const int bound = evaluateOnce(board, staticEval) + Search::futilityMargin;
+
+    return bound <= alpha ? std::optional<int>(bound) : std::nullopt;
+}
+
+// Whether futility pruning may skip the quiet move just made, which led to ply and is assumed to
+// score at most bound. Checks may mate, and a repetition or stalemate is a draw however bad the
+// evaluation. A stalemate only breaks the bound if that is negative, and looking for a legal reply
+// is the most expensive test, so it comes last.
+bool canPruneMove(Board& board, int ply, int bound) {
+    return board.repetitionDistance(ply) == 0 &&
+           !MoveGenerator::isKingInCheck(board, board.isWhiteToMove()) &&
+           (bound >= 0 || MoveGenerator::hasLegalMove(board));
 }
 
 // Nodes in check reduce nothing: every evasion answers a threat, and so few moves give their order
@@ -583,9 +641,11 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         return 0;
     }
 
+    std::optional<int> staticEval;
+
     // Like a null move cutoff, the bound is a guess, so it is not stored in the table
     if (const std::optional<int> futilityScore =
-            reverseFutilityScore(board, depth, alpha, beta, control)) {
+            reverseFutilityScore(board, depth, alpha, beta, control, staticEval)) {
         ++control->reverseFutilityCutoffs;
         return *futilityScore;
     }
@@ -636,6 +696,10 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
     const bool pvNode = beta - alpha > 1;
     const bool reduceLateMoves = canReduceLateMoves(board, depth, control);
 
+    // What futility pruning assumes quiet moves score at most, if it applies
+    std::optional<int> futility;
+    bool prunedMove = false;
+
     // Searches the move just made to newDepth with the window (low, high), from this node's point
     // of view
     auto searchMove = [&](int newDepth, int low, int high, int* moveHistoryPly, int* moveClockPly) {
@@ -647,7 +711,20 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         const Move& move = moves.moves[i];
         UndoState undo;
 
+        // The first move is always searched, so the node has a best move with a score of its own.
+        // It usually causes a cutoff, so the bound is only worked out after it.
+        if (i == 1) {
+            futility = futilityBound(board, depth, originalAlpha, beta, control, staticEval);
+        }
+
         board.makeMove(move, undo);
+
+        if (futility.has_value() && isQuiet(move) && canPruneMove(board, ply + 1, *futility)) {
+            board.unmakeMove(move, undo);
+            ++control->futilityPrunedMoves;
+            prunedMove = true;
+            continue;
+        }
 
         // Draws relied on by the search whose score is kept
         int moveHistoryPly = noHistoryPly;
@@ -720,12 +797,24 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         }
     }
 
+    // A skipped move may score up to the bound, so the node may too. In particular, it is not
+    // checkmated because every move that was searched is.
+    if (prunedMove) {
+        bestScore = std::max(bestScore, *futility);
+    }
+
     if (historyPly != nullptr) {
         *historyPly = std::min(*historyPly, subtreeHistoryPly);
     }
 
     if (clockPly != nullptr) {
         *clockPly = std::min(*clockPly, subtreeClockPly);
+    }
+
+    // A node that fails low because moves were skipped did so on a guess, so like a reverse
+    // futility cutoff it is not stored. One that fails high does so on a move that was searched.
+    if (prunedMove && bestScore <= originalAlpha) {
+        return bestScore;
     }
 
     // Store only scores whose repetitions lie entirely below this node; those hold along any path
@@ -930,6 +1019,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
     control.lateMoveReductions = limits.lateMoveReductions;
     control.seePruning = limits.seePruning;
     control.reverseFutilityPruning = limits.reverseFutilityPruning;
+    control.futilityPruning = limits.futilityPruning;
 
     const auto startTime = Clock::now();
 
@@ -976,7 +1066,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
                 tt->getCutoffs() - initialCutoffs, control.nullMoveTries, control.nullMoveCutoffs,
                 root->aspiration, root->failHighs, root->failLows, control.reducedSearches,
                 control.reducedResearches, control.seePrunedCaptures,
-                control.reverseFutilityCutoffs});
+                control.reverseFutilityCutoffs, control.futilityPrunedMoves});
         }
     }
 

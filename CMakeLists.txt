@@ -53,6 +53,17 @@ if(BUILD_TESTING)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests
     )
 
+    # Routes the search's calls to Evaluation::evaluate and MoveGenerator::hasLegalMove through
+    # counters in FutilityPruningTests.cpp. Only the test executable is linked this way. Needs a
+    # linker with --wrap, as on Linux; elsewhere the tests that count calls are left out.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options(chess_engine_tests PRIVATE
+            "LINKER:--wrap=_ZN10Evaluation8evaluateERK5Board"
+            "LINKER:--wrap=_ZN13MoveGenerator12hasLegalMoveER5Board"
+        )
+        target_compile_definitions(chess_engine_tests PRIVATE COUNT_CALLS)
+    endif()
+
     add_test(
         NAME chess_engine_tests
         COMMAND chess_engine_tests

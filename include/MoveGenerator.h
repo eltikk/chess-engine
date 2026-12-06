@@ -26,6 +26,8 @@ public:
     }
     static void generatePseudoLegalMoves(const Board& board, MoveList& MoveList);
     static void generateLegalMoves(Board& board, MoveList& legalMoves);
+    // Whether generateLegalMoves would find any move, without generating them all
+    static bool hasLegalMove(Board& board);
 
     static bool isSquareAttacked(const Board& board, int square, bool byWhite);
     static bool isKingInCheck(const Board& board, bool whiteKing);
