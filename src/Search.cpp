@@ -347,14 +347,44 @@ std::optional<int> futilityBound(const Board& board, int depth, int alpha, int b
     return bound <= alpha ? std::optional<int>(bound) : std::nullopt;
 }
 
-// Whether futility pruning may skip the quiet move just made, which led to ply and is assumed to
-// score at most bound. Checks may mate, and a repetition or stalemate is a draw however bad the
-// evaluation. A stalemate only breaks the bound if that is negative, and looking for a legal reply
-// is the most expensive test, so it comes last.
+// Whether futility or late move pruning may skip the quiet move just made, which led to ply and is
+// assumed to score at most bound. Checks may mate, and a repetition or stalemate is a draw however
+// bad the evaluation. A stalemate only breaks the bound if that is negative, and looking for a
+// legal reply is the most expensive test, so it comes last.
 bool canPruneMove(Board& board, int ply, int bound) {
     return board.repetitionDistance(ply) == 0 &&
            !MoveGenerator::isKingInCheck(board, board.isWhiteToMove()) &&
            (bound >= 0 || MoveGenerator::hasLegalMove(board));
+}
+
+// Whether late move pruning may skip quiet moves ordered late at this node. alpha and beta are the
+// node's own window.
+bool canPruneLateMoves(const Board& board, int depth, int alpha, int beta,
+                       const Search::Control* control) {
+    constexpr int mateScore = 100000;
+    constexpr int mateThreshold = mateScore - 1000;
+
+    if (control == nullptr || !control->lateMovePruning ||
+        depth > Search::lateMovePruningMaxDepth) {
+        return false;
+    }
+
+    // PV nodes need exact scores, and no assumption about skipped moves can prove a mate bound.
+    // Moves are only skipped after a searched move scored above a losing mate without beating
+    // alpha, so alpha, which the node may then return, is not a losing mate score.
+    if (beta - alpha > 1 || beta >= mateThreshold) {
+        return false;
+    }
+
+    // A skipped move could reach a fifty-move draw within the node's depth
+    if (board.getHalfmoveClock() + depth >= Board::fiftyMoveLimit) {
+        return false;
+    }
+
+    // Every evasion answers a threat. Without a piece, every move is a king or pawn move, and in
+    // such endings one particular tempo or king move often decides the game.
+    return pieceCount(board, board.isWhiteToMove()) > 0 &&
+           !MoveGenerator::isKingInCheck(board, board.isWhiteToMove());
 }
 
 // Nodes in check reduce nothing: every evasion answers a threat, and so few moves give their order
@@ -700,6 +730,10 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
     std::optional<int> futility;
     bool prunedMove = false;
 
+    // Whether late move pruning applies, and whether it skipped a move
+    bool pruneLateMoves = false;
+    bool prunedLateMove = false;
+
     // Searches the move just made to newDepth with the window (low, high), from this node's point
     // of view
     auto searchMove = [&](int newDepth, int low, int high, int* moveHistoryPly, int* moveClockPly) {
@@ -715,14 +749,29 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         // It usually causes a cutoff, so the bound is only worked out after it.
         if (i == 1) {
             futility = futilityBound(board, depth, originalAlpha, beta, control, staticEval);
+            pruneLateMoves = canPruneLateMoves(board, depth, originalAlpha, beta, control);
         }
+
+        // Late move pruning assumes a skipped move scores at most alpha. While every move searched
+        // so far is mated, the node looks for a defence among the rest.
+        const bool futile = futility.has_value() && isQuiet(move);
+        const bool late = !futile && pruneLateMoves && i >= lateMovePruningMoves(depth) &&
+                          isQuiet(move) && !sameMove(move, killers[0]) &&
+                          !sameMove(move, killers[1]) && bestScore > -mateThreshold;
 
         board.makeMove(move, undo);
 
-        if (futility.has_value() && isQuiet(move) && canPruneMove(board, ply + 1, *futility)) {
+        if ((futile || late) && canPruneMove(board, ply + 1, futile ? *futility : originalAlpha)) {
             board.unmakeMove(move, undo);
-            ++control->futilityPrunedMoves;
-            prunedMove = true;
+
+            if (futile) {
+                ++control->futilityPrunedMoves;
+                prunedMove = true;
+            } else {
+                ++control->lateMovePrunedMoves;
+                prunedLateMove = true;
+            }
+
             continue;
         }
 
@@ -803,6 +852,12 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
         bestScore = std::max(bestScore, *futility);
     }
 
+    // Nothing bounds a move skipped by late move pruning, so a node that skipped one and fails low
+    // returns alpha, the weakest fail low
+    if (prunedLateMove) {
+        bestScore = std::max(bestScore, originalAlpha);
+    }
+
     if (historyPly != nullptr) {
         *historyPly = std::min(*historyPly, subtreeHistoryPly);
     }
@@ -813,7 +868,7 @@ int Search::negamax(Board& board, int depth, int ply, int alpha, int beta, std::
 
     // A node that fails low because moves were skipped did so on a guess, so like a reverse
     // futility cutoff it is not stored. One that fails high does so on a move that was searched.
-    if (prunedMove && bestScore <= originalAlpha) {
+    if ((prunedMove || prunedLateMove) && bestScore <= originalAlpha) {
         return bestScore;
     }
 
@@ -1020,6 +1075,7 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
     control.seePruning = limits.seePruning;
     control.reverseFutilityPruning = limits.reverseFutilityPruning;
     control.futilityPruning = limits.futilityPruning;
+    control.lateMovePruning = limits.lateMovePruning;
 
     const auto startTime = Clock::now();
 
@@ -1066,7 +1122,8 @@ std::optional<Move> Search::findBestMove(Board& board, const Limits& limits,
                 tt->getCutoffs() - initialCutoffs, control.nullMoveTries, control.nullMoveCutoffs,
                 root->aspiration, root->failHighs, root->failLows, control.reducedSearches,
                 control.reducedResearches, control.seePrunedCaptures,
-                control.reverseFutilityCutoffs, control.futilityPrunedMoves});
+                control.reverseFutilityCutoffs, control.futilityPrunedMoves,
+                control.lateMovePrunedMoves});
         }
     }
 

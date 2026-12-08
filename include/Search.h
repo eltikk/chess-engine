@@ -42,6 +42,8 @@ class Search {
         std::uint64_t reverseFutilityCutoffs = 0;
         // Quiet moves futility pruning skipped because the static evaluation is too far below alpha
         std::uint64_t futilityPrunedMoves = 0;
+        // Quiet moves late move pruning skipped because they were ordered late at a shallow node
+        std::uint64_t lateMovePrunedMoves = 0;
     };
 
     // A completed search of the root moves: the best move and its exact score
@@ -112,6 +114,19 @@ class Search {
     // can win material two plies later.
     static constexpr int futilityMargin = 160;
 
+    // Late move pruning: a non-PV node with at most lateMovePruningMaxDepth plies left, not in
+    // check and with a piece to move, skips the quiet moves ordered after the first
+    // lateMovePruningMoves(depth), counting every move before them whether searched or skipped.
+    // Killers, checks and moves that repeat a position are searched, and so are stalemating moves
+    // if alpha is negative. While every move searched so far is mated, no move is skipped.
+    //
+    // Nothing bounds what a skipped move scores: the rule only assumes that moves ordered this late
+    // rarely beat alpha. A node that fails low after skipping one therefore returns alpha, the
+    // weakest fail low, and like a futility fail low it is not stored in the table.
+    static constexpr int lateMovePruningMaxDepth = 3;
+
+    static constexpr int lateMovePruningMoves(int depth) { return 3 + depth * depth; }
+
     // No new iteration starts after the soft deadline; the hard deadline interrupts one in progress
     struct Limits {
         int depth = maxSearchDepth;
@@ -122,6 +137,7 @@ class Search {
         bool seePruning = true;
         bool reverseFutilityPruning = true;
         bool futilityPruning = true;
+        bool lateMovePruning = true;
     };
 
     // Once stopped is set, every search function returns at once and its score must be ignored
@@ -152,6 +168,10 @@ class Search {
         // And so does skipping quiet moves well below alpha
         bool futilityPruning = false;
         std::uint64_t futilityPrunedMoves = 0;
+
+        // And so does skipping quiet moves ordered late
+        bool lateMovePruning = false;
+        std::uint64_t lateMovePrunedMoves = 0;
     };
 
     // Quiet moves that caused a beta cutoff, two per ply, the most recent first

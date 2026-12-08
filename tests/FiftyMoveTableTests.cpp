@@ -468,13 +468,14 @@ TEST_CASE("Clock-tagged cutoffs after a capture or pawn move do not tie the posi
 }
 
 TEST_CASE("Scores relying on tagged cutoffs in a real search are stored for that clock only") {
-    // Late move reductions would shape the tree differently
+    // Late move reductions and late move pruning would shape the tree differently
     constexpr int rootClock = 90;
     TranspositionTable tt(16);
     Board root = boardFrom(kingQueenFen(rootClock));
     Search::Limits limits;
     limits.depth = 9;
     limits.lateMoveReductions = false;
+    limits.lateMovePruning = false;
     Search::findBestMove(root, limits, nullptr, {}, &tt);
 
     // The clock changes scores in this ending: at ply 7, this placement scores -860 at clock 97

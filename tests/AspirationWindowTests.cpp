@@ -121,8 +121,8 @@ bool sameIteration(const Search::IterationInfo& a, const Search::IterationInfo& 
            a.failLows == b.failLows;
 }
 
-// Without null move pruning, late move reductions, SEE pruning or either futility pruning, so
-// scores can be compared with full-window searches
+// Without null move pruning, late move reductions, SEE pruning, either futility pruning or late
+// move pruning, so scores can be compared with full-window searches
 std::vector<Search::IterationInfo> iterate(Board& board, int depth) {
     std::vector<Search::IterationInfo> iterations;
     Search::Limits limits;
@@ -132,6 +132,7 @@ std::vector<Search::IterationInfo> iterate(Board& board, int depth) {
     limits.seePruning = false;
     limits.reverseFutilityPruning = false;
     limits.futilityPruning = false;
+    limits.lateMovePruning = false;
     Search::findBestMove(board, limits, nullptr, [&iterations](const Search::IterationInfo& info) {
         iterations.push_back(info);
     });
@@ -532,6 +533,7 @@ TEST_CASE("A timed search interrupted in aspiration iterations reports only comp
         limits.seePruning = false;
         limits.reverseFutilityPruning = false;
         limits.futilityPruning = false;
+        limits.lateMovePruning = false;
 
         std::vector<Search::IterationInfo> iterations;
         const auto bestMove = Search::findBestMove(
